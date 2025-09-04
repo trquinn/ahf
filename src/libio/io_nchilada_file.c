@@ -201,12 +201,11 @@ io_nchilada_file_close(io_logging_t log,
                 io_nchilada_file_t *f)
 {
 
-
-    if ((*f)->file == NULL) {fprintf(stderr,"WARNING file is null but has not been closed %s\n",(*f)->fname);}////////////////// TODO debugging
-
         /* Catch NULLs */
         if (f == NULL || *f == NULL)
                 return;
+
+        if ((*f)->file == NULL) {fprintf(stderr,"WARNING file is null but has not been closed %s\n",(*f)->fname);}////////////////// TODO debugging
 
 	        /* Put header to the file if necessary */
   /* XXX Only relevant for writing */  //////////// TODO: do we want to support NCHILADA writing ??

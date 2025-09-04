@@ -309,7 +309,7 @@ local_get_block_softening(io_logging_t log,
 
 
 /**
- * \brief read particle positions field from the open file
+ * \brief read particle iOrder field from the open file
  *        
  * \param log
  * \param f
@@ -463,7 +463,9 @@ io_nchilada_open(io_logging_t log,
       (f->files)[i] = io_nchilada_file_open(log, fnames[i], swapped, mode, reader);
 #               endif
 
-      if ((f->files)[i] == NULL) {
+      /* A NULL files entry will indicate a non-existent iord file */
+      if ((f->files)[i] == NULL
+          && !(i == GASID || i == DARKID || i == STARID)) {
         int32_t j;
         for (j=i; i<f->numfiles; j++)
           free(fnames[j]);
@@ -477,9 +479,15 @@ io_nchilada_open(io_logging_t log,
         return NULL;
       } // end if files[i] == NULL
 
-      fprintf(stderr,"rank %d of %d opened files %d %s %s \n",f->rank,f->size,i,((f->files)[i])->fname, fnames[i]); fflush(stderr);////////////////// TODO debugging ////////////
-
-      
+      if(f->files[i]) {
+          fprintf(stderr,"rank %d of %d opened files %d %s %s \n",f->rank,
+                  f->size,i,((f->files)[i])->fname, fnames[i]);
+          fflush(stderr);////////////////// TODO debugging ////////////
+      }
+      else {
+          fprintf(stderr,"rank %d of %d files %d %s not found\n",f->rank,
+                  f->size,i, fnames[i]);
+      }
     } // end loop over all f->numfiles 
 
     
@@ -565,6 +573,8 @@ fprintf(stderr,"You have defined WITH_MPI and BCASTHEADER is defined rank %d of 
   if(f->rank_mycomm == 0) {
 #endif
     for (i=0; i<f->numfiles; i++) {      
+      if(!f->files[i])
+          continue;
       io_logging_msg(log, INT32_C(5),
 		     "Starting to initialize file object from %s",
 		     f->files[i]->fname);
@@ -590,6 +600,8 @@ fprintf(stderr,"You have defined WITH_MPI and BCASTHEADER is defined rank %d of 
   else {
     /* allocate memory on this MPI task to hold the header for each file */
     for (i=0; i<f->numfiles; i++) {
+      if(!f->files[i])
+          continue;
       // TODO debugging careful: "header" is more than just NChilada file format header
       ((f->files)[i])->header = (io_nchilada_header_t)malloc(sizeof(io_nchilada_header_struct_t));  // with mpi, rank 0 header malloc in io_nchilada_file_init
     }
@@ -597,6 +609,8 @@ fprintf(stderr,"You have defined WITH_MPI and BCASTHEADER is defined rank %d of 
 
     /* Broadcast the header of each file from rank==0 to all other MPI tasks */ 
   for (i=0; i<f->numfiles; i++) {
+    if(!f->files[i])
+        continue;
     MPI_Bcast(((f->files)[i])->header,sizeof(io_nchilada_header_struct_t),MPI_BYTE,0,f->mycomm); 
 
     /* io_nchilada_file_init() also set some more relevant values in f */   
@@ -696,6 +710,32 @@ io_nchilada_readpart(io_logging_t log,
 }
 ***/
 
+static inline void set_ids_default(io_logging_t log,
+                                   uint64_t pskip_file,
+                                   uint64_t pread_file,
+                                   uint64_t iStartIOrd,  /* depending
+                                                            on particle type */
+                                   io_file_strg_struct_t strg)
+{
+    uint64_t iPart;
+    /* See if we have to set the IDs */
+    if (strg.id.val == NULL) {
+        io_logging_warn(log, INT32_C(1),
+                        "Discarding IDs as no storage for the IDs "
+                        "has been specified.");
+                   return;
+    }
+    for (iPart=0; iPart < pread_file; iPart++) {
+        int64_t iOrder = iStartIOrd + iPart + pskip_file;
+        if (strg.bytes_int == 4) {
+            *((uint32_t *)strg.id.val) = (uint32_t)iOrder;
+        } else {
+            *((uint64_t *)strg.id.val) = iOrder;
+        }
+        /* Increment the pointers to the next particle */
+        strg.id.val = (void *)(((char *)strg.id.val) + strg.id.stride);
+    }
+}
 
   /* NChilada has a single file for each species and each field. 
         e.g. 1 file for gas positions. */
@@ -730,6 +770,7 @@ io_nchilada_readpart_raw(io_logging_t log,
 	uint32_t ispecies;
 	uint64_t pskip_file, pread_file, pread_todo, pread_done, pread_function_return; // 
 	int32_t i;   // max i will be numfiles
+        int bHaveIords = 1;
 	
 	/* Check if we actually have to do something */
 	if ( (f == NULL) || (f->files[0]->header == NULL) )
@@ -741,6 +782,12 @@ io_nchilada_readpart_raw(io_logging_t log,
 	nstar = 0;
 
 	for (i=0; i<f->numfiles; i++) {    // 1st time, just get the number of particles from headers
+            if((f->files[i] == NULL)
+               && (i == GASID || i == DARKID || i == STARID)) {
+                bHaveIords = 0;
+                continue;  /* iord files not found */
+            }
+
 	  /* */   
 	  /******************************************************************* \
 	   *  Skip HEADER so ready to read particles                           *
@@ -767,7 +814,7 @@ io_nchilada_readpart_raw(io_logging_t log,
 			       f->files[i]->fname);
 	    }
 	  } // close if pos
-	  fprintf(stderr,"file ngas ndark nstar %s %llu %llu %llu\n", f->files[i]->fname,ngas,ndark,nstar); //////////////////////// TODO debugging
+	  fprintf(stderr,"file ngas ndark nstar %s %lu %lu %lu\n", f->files[i]->fname,ngas,ndark,nstar); //////////////////////// TODO debugging
       } // close of numfiles loop
 
 
@@ -806,7 +853,10 @@ io_nchilada_readpart_raw(io_logging_t log,
        ////////////////////////// TODO: if ngas,ndark or nstar = 0, verify: does this all work?
        /* This could be made cleaner */
        for (i=0; i<f->numfiles; i++) { // read the particles
-
+           if(i == GASID && !bHaveIords)
+               set_ids_default(log, pskip_file, pread_file, 0, strg);
+           if(f->files[i] == NULL)
+               continue;
 	 fprintf(stderr,"gas i file %d %s rank %d\n",i,f->files[i]->fname,f->rank); fflush(stderr); ////////////// TODO debugging
 	 
 	 if (local_i_am_gasfile(f->files[i]->fname)) {  
@@ -952,6 +1002,10 @@ io_nchilada_readpart_raw(io_logging_t log,
 
        for (i=0; i<f->numfiles; i++) { // scan all filenames
 
+           if(i == DARKID && !bHaveIords)
+               set_ids_default(log, pskip_file, pread_file, ngas, strg);
+           if(f->files[i] == NULL)
+               continue;
 	 fprintf(stderr,"dark i file %d %s rank %d\n",i,f->files[i]->fname,f->rank); fflush(stderr); ////////////// TODO debugging
 
 	 if (local_i_am_darkfile(f->files[i]->fname)) {  // dark files
@@ -1051,7 +1105,7 @@ io_nchilada_readpart_raw(io_logging_t log,
 
 
      } // end of this task reads dark matter
-     fprintf(stderr,"rank %d of %d dark pskip pread pread_done pread_todo pread_file pskip_file %llu %llu %llu %llu %llu %llu\n", f->rank, f->size,pskip,pread,pread_done,pread_todo,pread_file,pskip_file); //////////////////////// TODO debugging
+     fprintf(stderr,"rank %d of %d dark pskip pread pread_done pread_todo pread_file pskip_file %lu %lu %lu %lu %lu %lu\n", f->rank, f->size,pskip,pread,pread_done,pread_todo,pread_file,pskip_file); //////////////////////// TODO debugging
      pskip_file = 0; 
      pread_file = 0;
 
@@ -1078,6 +1132,10 @@ io_nchilada_readpart_raw(io_logging_t log,
 
        for (i=0; i<f->numfiles; i++) { // scan all filenames
 
+           if(i == STARID && !bHaveIords)
+               set_ids_default(log, pskip_file, pread_file, ngas+ndark, strg);
+           if(f->files[i] == NULL)
+               continue;
 	 fprintf(stderr,"star i file %d %s rank %d\n",i,f->files[i]->fname,f->rank); fflush(stderr); ////////////// TODO debugging
 
 	 if (local_i_am_starfile(f->files[i]->fname)) {  // star files
@@ -1178,7 +1236,7 @@ io_nchilada_readpart_raw(io_logging_t log,
 
 
      //// TODO verify pread_done == pread
-     fprintf(stderr,"rank %d of %d star pskip pread pread_done pread_todo pread_file pskip_file  %llu %llu %llu %llu %llu %llu\n", f->rank, f->size,pskip,pread,pread_done,pread_todo,pread_file,pskip_file); //////////////////////// TODO debugging
+     fprintf(stderr,"rank %d of %d star pskip pread pread_done pread_todo pread_file pskip_file  %lu %lu %lu %lu %lu %lu\n", f->rank, f->size,pskip,pread,pread_done,pread_todo,pread_file,pskip_file); //////////////////////// TODO debugging
 
 
 #if (defined WITH_MPI)
@@ -2674,7 +2732,7 @@ local_get_block_id(io_logging_t log,
         uint64_t i;
 	int64_t signed_fid;
 	int32_t dummy_signed_int;
-	
+
         /* Figure out how many bytes are used for float storage */
 	// // TODO: assuming ids are signed ints given by "code" but ahf ids are unsigned.
 	// //     TODO      This will break IDs if there are any coded negative IDs.
